@@ -1,0 +1,417 @@
+---
+title: "Unsupervised Learning"
+subtitle: "Homework 2 | Course instructor: Assoc. Prof. Jacek Lewkowicz"
+author: "Thai Vy Tran - Student ID: 499880"
+date: "University of Warsaw - 2026/2027"
+
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    code_folding: show
+    number_sections: false
+---
+
+```{r setup,include=FALSE}
+packages<-c("data.table","ggplot2","ggrepel","vegan","knitr")
+missing<-packages[!vapply(packages,requireNamespace,logical(1),quietly=TRUE)]
+if(length(missing))stop("Install the following R packages: ",paste(missing,collapse=", "))
+library(ggplot2)
+knitr::opts_chunk$set(echo=TRUE,message=FALSE,fig.align="center",fig.width=9,fig.height=4.2,dpi=130,out.width="100%")
+theme_set(theme_minimal(base_size=12)+theme(panel.grid.minor=element_blank(),
+  strip.text=element_text(face="bold",colour="midnightblue"),legend.position="bottom",
+  plot.margin=margin(10,15,8,8),axis.title=element_text(colour="grey25")))
+input_colors<-c("Level retained"="steelblue","Person-centered"="darkorange3")
+case_colors<-c("firebrick","darkcyan","purple")
+```
+
+Two people in this sample gave exactly the same total score across 21 descriptions of human values. On two of the questions, though, they chose opposite ends of the scale. Would a two-dimensional map put them close together? I compare 4 maps of the same 900 respondents, varying one decision at a time. The 1st is whether to keep each person's overall response level. The 2nd is whether to use PCA or NMDS.
+
+# 1. Data and random sample
+
+The **European Social Survey, Round 11, edition 4.3** contains 50,116 interviews from 30 countries. The 21 Schwartz items ask how much a person in a short description resembles the respondent. An answer of **1** means *very much like me* and **6** means *not like me at all*. Only answers from 1 to 6 count as valid. The codebook identifies 66 as not applicable, 77 as refusal, 88 as don’t know and 99 as no answer. A complete profile lets every pair of respondents be compared on the same 21 items.
+
+```{r ess-values}
+items<-c("ipcrtiva","impricha","ipeqopta","ipshabta","impsafea","impdiffa","ipfrulea",
+  "ipudrsta","ipmodsta","ipgdtima","impfreea","iphlppla","ipsucesa","ipstrgva",
+  "ipadvnta","ipbhprpa","iprspota","iplylfra","impenva","imptrada","impfuna")
+fields<-c("essround","edition","cntry","idno",items)
+
+csv<-file.path("ESS11e04_3","ESS11e04_3.csv")
+survey<-as.data.frame(data.table::fread(csv,select=fields,showProgress=FALSE))
+stopifnot(all(fields%in%names(survey)),nrow(survey)==50116,all(survey$essround==11),
+  all(survey$edition==4.3),length(unique(survey$cntry))==30,!anyDuplicated(survey[c("cntry","idno")]))
+```
+
+The seed is my student ID: 499880. The first draw selects 3 countries from the sorted country codes. The next 3 draws each select 300 eligible respondents without replacement, in the order the countries were drawn. Sorting by interview ID within countries makes the draw independent of file order.
+
+```{r balanced-sample}
+seed<-499880 #studentID
+
+RNGkind("Mersenne-Twister","Inversion","Rejection")
+set.seed(seed)
+
+countries<-sample(sort(unique(survey$cntry),method="radix"),3)
+survey<-survey[order(survey$cntry,survey$idno,method="radix"),]
+valid<-rowSums(sapply(survey[items],function(x)x%in%1:6))==length(items)
+pools<-lapply(countries,function(cc)which(survey$cntry==cc & valid))
+stopifnot(all(lengths(pools)>=300))
+draw<-unlist(lapply(pools,function(pool)sample(pool,300,replace=FALSE)))
+people<-survey[draw,]
+key<-paste(people$cntry,people$idno,sep="-")
+original<-as.matrix(people[items])
+rownames(original)<-key
+stopifnot(nrow(original)==900,!anyDuplicated(key),all(table(people$cntry)==300),all(original%in%1:6))
+counts<-data.frame(Country=countries,Interviews=as.integer(table(survey$cntry)[countries]),
+  Eligible=lengths(pools),Sample=as.integer(table(people$cntry)[countries]))
+counts$Excluded<-counts$Interviews-counts$Eligible
+knitr::kable(counts[c("Country","Interviews","Excluded","Eligible","Sample")],row.names=FALSE,
+  caption="Sampling frame in draw order. Excluded means at least one invalid item.")
+```
+
+The draw gives **Poland (PL), Cyprus (CY) and Iceland (IS)** equal weight. The share of interviews excluded ranges from 5.3% in Iceland to 6.9% in Poland. If nonresponse is related to people's values, the complete profiles may be selective. The unweighed results describe these 900 respondents.
+
+# 2. What changes when the responses are centered?
+
+First, reversing each answer to `7 − response` makes higher scores correspond to stronger identification. This reversal leaves Euclidean distances unchanged. Both analyses keep the common six-point scale, so a one-category difference has the same weight for every question -> this treats the gaps between consecutive categories as approximately equal.
+
+* **Level retained.** a person who identifies strongly with nearly every portrait can be far from someone who rarely does so.
+* **Person-centered.** subtracting each person's mean across the 21 items makes a positive score indicate a value they endorse more strongly than their own average. This follows the within-person adjustment discussed by Schwartz. It also removes any genuine differences in broad endorsement.
+
+```{r response-level}
+X<-7-original
+level<-rowMeans(X)
+Z<-X-level
+stopifnot(max(abs(rowMeans(Z)))<1e-10)
+
+#2 parts of squared distance are orthogonal
+value_dist<-function(x)as.dist(sqrt(round(as.matrix(dist(x))^2,10)))
+dx<-value_dist(X)
+dz<-value_dist(Z)
+level_part<-ncol(X)*as.vector(dist(level))^2
+stopifnot(max(abs(as.vector(dx)^2-as.vector(dz)^2-level_part))<1e-7)
+level_pct<-100*sum(level_part)/sum(dx^2)
+constant<-sum(rowSums(Z^2)==0)
+```
+
+For any 2 people, the **squared distance with levels retained** = their **squared centered distance plus 21 times the squared difference between their means**. Across all pairs, the mean-level term accounts for **`r round(level_pct,1)`%** of total squared distance. The sample includes `r constant` people who gave the same answer to every item. Their centered profiles coincide at zero because the answers reveal no preference among the portraits.
+
+# 3. Which values define the main directions?
+
+## 3.1. How much is visible in 2 dimensions?
+
+PCA subtracts each item's sample mean in both fits. This step differs from subtracting each person's mean in Section 2. The two-dimensional plots use the first 2 components for comparison with NMDS. The full spectrum shows how much information that choice leaves out.
+
+```{r pca-fit}
+#orient signs by named items so interpretations are reproducible
+fit_pca<-function(x,anchors){
+  fit<-prcomp(x,center=TRUE,scale.=FALSE)
+  direction<-sign(fit$rotation[cbind(match(anchors,colnames(x)),1:2)])
+  fit$x[,1:2]<-sweep(fit$x[,1:2],2,direction,"*")
+  fit$rotation[,1:2]<-sweep(fit$rotation[,1:2],2,direction,"*")
+  fit
+}
+p<-fit_pca(X,c("ipsucesa","impsafea"))
+q<-fit_pca(Z,c("impsafea","impricha"))
+variance<-function(fit)100*fit$sdev^2/sum(fit$sdev^2)
+eigen_pct<-cbind("Level retained"=variance(p),"Person-centered"=variance(q))
+
+#check whether the same contrast reappears on another axis
+axis_match<-cor(p$x[,2],q$x[,1])
+pc_summary<-data.frame(Input=colnames(eigen_pct),PC1=eigen_pct[1,],PC2=eigen_pct[2,],
+  Both=colSums(eigen_pct[1:2,]),PCs_for_80=apply(eigen_pct,2,function(v)which(cumsum(v)>=80)[1]),
+  Mean_vs_PC1=c(cor(level,p$x[,1]),cor(level,q$x[,1])))
+knitr::kable(pc_summary,digits=3,row.names=FALSE,
+  caption="Variance explained (%) and Pearson correlation of PC1 with each person's mean endorsement.")
+```
+
+```{r scree,fig.height=3.35,fig.cap="Figure 1. Share of variance added by each component. The first two points in each series define the PCA maps."}
+scree<-data.frame(PC=rep(1:21,2),Percent=as.vector(eigen_pct),
+  Input=rep(colnames(eigen_pct),each=21))
+ggplot(scree,aes(PC,Percent,colour=Input,shape=Input))+
+  geom_vline(xintercept=2.5,linetype=2,colour="grey60")+
+  geom_line(linewidth=.85)+geom_point(size=2.2)+scale_colour_manual(values=input_colors)+
+  scale_x_continuous(breaks=seq(1,21,2))+labs(x="Principal component",y="Variance explained (%)",colour=NULL,shape=NULL)
+```
+
+With the overall response level retained, PC1 correlates **`r sprintf("%.3f",pc_summary$Mean_vs_PC1[1])`** with the average endorsement score. Almost the entire first axis reflects how strongly a person identifies with the portraits in general. After person-centering this correlation is `r sprintf("%.3f",pc_summary$Mean_vs_PC1[2])`. The first 2 PCs together capture **`r sprintf("%.2f",pc_summary$Both[1])`%** of the original variance and **`r sprintf("%.2f",pc_summary$Both[2])`%** of the centered variance. Both versions need 12 components to reach 80%, so each map leaves out a substantial part of the profiles.
+
+## 3.2. Reading the item correlations
+
+Each cell in Figure 2 is the Pearson correlation between an item and a component score, using the same preprocessing for both. The labels group the 21 portraits into the ten Schwartz values. All models use the individual items.
+
+```{r item-correlations,fig.height=7.8,fig.width=9,fig.cap="Figure 2. Signed item correlations. Group labels follow the Schwartz key. Signs fix the reading direction of an axis and can be reversed together."}
+short<-c("Creativity","Wealth","Equal opportunities","Show abilities","Personal safety",
+  "Try new things","Follow rules","Understand others","Modesty","Have a good time",
+  "Choose freely","Help others","Success","Strong government","Adventure","Behave properly",
+  "Respect from others","Loyalty","Protect nature","Tradition","Have fun")
+domain<-c("Self-direction","Power","Universalism","Achievement","Security","Stimulation",
+  "Conformity","Universalism","Tradition","Hedonism","Self-direction","Benevolence",
+  "Achievement","Security","Stimulation","Conformity","Power","Benevolence","Universalism",
+  "Tradition","Hedonism")
+item_order<-c(1,11,6,15,10,21,4,13,2,17,5,14,7,16,9,20,12,18,3,8,19)
+item_label<-paste(domain,short,sep="  /  ")
+loadings<-cbind(cor(X,p$x[,1:2]),cor(Z,q$x[,1:2]))
+load_plot<-data.frame(Item=factor(rep(item_label,4),levels=rev(item_label[item_order])),
+  Input=rep(colnames(eigen_pct),each=42),Axis=rep(rep(c("PC1","PC2"),each=21),2),
+  Correlation=as.vector(loadings))
+ggplot(load_plot,aes(Axis,Item,fill=Correlation))+geom_tile(colour="white")+
+  geom_text(aes(label=sprintf("%.2f",Correlation),colour=abs(Correlation)>.50),size=3.1)+
+  scale_colour_manual(values=c("FALSE"="grey15","TRUE"="white"),guide="none")+
+  scale_fill_gradient2(low="sienna",mid="ivory",high="steelblue4",limits=c(-.75,.75))+
+  facet_wrap(~Input,nrow=1)+labs(x=NULL,y=NULL,fill="Correlation")+
+  theme(panel.grid=element_blank(),axis.text.y=element_text(size=10))
+```
+
+All 21 items correlate positively with the first component when response levels are retained. The second component separates tradition and behaving properly from adventure and having a good time. Then after centering, this contrast moves to **PC1**. The correlation between the old PC2 scores and the new PC1 scores is **`r sprintf("%.3f",axis_match)`**. Much of the apparent change in the axes comes from a familiar pattern moving into first place.
+
+On centered PC1, adventure (−0.71) lies opposite behaving properly (+0.63) and tradition (+0.63). On centered PC2, showing one's abilities (+0.64) and wealth (+0.56) contrast with helping others (−0.57) and loyalty (−0.55). These patterns resemble Schwartz's contrasts between conservation and openness to change, and between self-enhancement and self-transcendence.
+
+The 10 value groups donot fall neatly onto 2 axes. For example, creativity and freedom of choice both belong to self-direction, yet creativity is more closely related to centered PC1 and freedom of choice to PC2. Centering also forces the 21 deviations to sum to zero. This can make 2 values look more strongly opposed than they were in the original answers.
+
+```{r within-country-check}
+#compare these items before and after person-centering
+safety_adventure<-function(x)cor(x[,"impsafea"],x[,"ipadvnta"])
+
+country_check<-do.call(rbind,lapply(countries,function(cc){
+  i<-people$cntry==cc
+  data.frame(Country=cc,Adventure_PC1=cor(Z[i,"ipadvnta"],q$x[i,1]),
+    Safety_PC1=cor(Z[i,"impsafea"],q$x[i,1]),Wealth_PC2=cor(Z[i,"impricha"],q$x[i,2]),
+    Understanding_PC2=cor(Z[i,"ipudrsta"],q$x[i,2]))
+}))
+knitr::kable(country_check,digits=2,row.names=FALSE,caption="Selected item correlations within each country, using the same pooled centered axes.")
+```
+
+The correlation between safety and adventure changes from **`r sprintf("%.2f",safety_adventure(X))`** to **`r sprintf("%.2f",safety_adventure(Z))`** after centering. There is a weak negative association in the original answers, but the choice of preprocessing matters for its strength. All 4 item–axis relationships in the table have consistent signs within the three countries. This makes a purely between-country explanation less convincing. A stronger claim about comparability across languages would require a separate measurement study.
+
+# 4. How well do four maps preserve similarity?
+
+## 4.1. A distance-based alternative
+
+For a question about who resembles whom, preserving the order of distances is a reasonable alternative to maximizing variance. NMDS fits 2 coordinates/person while allowing a monotone relationship between the input distances and map distances. Both methods start from the same Euclidean geometry for each version of the data. The ordinal fit operates on the **distances**. It still inherits the equal-step assumption used to calculate them.
+
+Each NMDS fit starts once from the first 2 PCs and 4 times from random coordinates. The lowest Stress-1 selects the map. Equal input distances share a fitted disparity, and the same random starts are used for both inputs.
+
+```{r nmds-fits}
+fit_nmds<-function(d,start){
+  set.seed(seed)
+  starts<-c(list(start),replicate(4,matrix(rnorm(2*nrow(start)),ncol=2),simplify=FALSE))
+  fits<-lapply(starts,function(y)vegan::monoMDS(d,y=y,k=2,weakties=FALSE,maxit=400))
+  stress<-vapply(fits,function(fit)fit$stress,numeric(1))
+  best<-fits[[which.min(stress)]]
+  list(solutions=lapply(fits,function(fit)fit$points),points=best$points,stress=best$stress,all_stress=stress,
+       steps=best$iters,limit=best$icause==1)
+}
+raw_mds<-fit_nmds(dx,p$x[,1:2])
+center_mds<-fit_nmds(dz,q$x[,1:2])
+fit_details<-function(model){
+  data.frame(Best=min(model$all_stress),Worst=max(model$all_stress),
+    Iterations=model$steps,Hit_limit=model$limit)
+}
+diagnostics<-rbind(fit_details(raw_mds),fit_details(center_mds))
+knitr::kable(data.frame(Input=colnames(eigen_pct),diagnostics),digits=4,row.names=FALSE,
+  caption="Stress-1 across five starts. Iterations and the 400-step limit refer to the selected solution.")
+```
+
+Within each fit, the best and worst stress values differ by less than 0.005. Both selected runs stop before 400 iterations. The lowest stress is about 0.223 with levels retained and 0.236 after centering. These figures describe overall fit. Section 5.3 checks how much a single pair's position varies between starts.
+
+## 4.2. Global distances and individual rankings
+
+For each map, Spearman's correlation compares the ordering of all 404,550 pairwise distances with the ordering in its own 21-item input. The second measure starts with one person at a time. Rank the other 899 people from nearest to farthest in each space, take the absolute change in each rank and average. Dividing by 898 and multiplying by 100 puts the error in percentile points. A smaller value means closer agreement (equal distances receive their average rank).
+
+```{r map-quality}
+maps<-list(A=p$x[,1:2],B=q$x[,1:2],C=raw_mds$points,D=center_mds$points)
+map_names<-c("A   PCA / level retained","B   PCA / centered","C   NMDS / level retained","D   NMDS / centered")
+
+#drop self-distances before ranking each row
+rank_rows<-function(d){
+  m<-round(as.matrix(d),10)
+  diag(m)<-NA
+  t(apply(m,1,rank,na.last="keep",ties.method="average"))
+}
+rank_gap<-function(a,b)100*rowMeans(abs(a-b),na.rm=TRUE)/(nrow(X)-2)
+ranks<-lapply(maps,function(x)rank_rows(dist(x)))
+targets<-list(dx,dz,dx,dz)
+target_ranks<-list(rank_rows(dx),rank_rows(dz))
+input_id<-c(1,2,1,2)
+errors<-sapply(seq_along(maps),function(j)rank_gap(ranks[[j]],target_ranks[[input_id[j]]]))
+rho<-sapply(seq_along(maps),function(j)cor(as.vector(targets[[j]]),as.vector(dist(maps[[j]])),method="spearman"))
+quality<-data.frame(Map=map_names,Spearman=rho,Mean_rank_error=colMeans(errors))
+
+knitr::kable(quality,digits=3,row.names=FALSE,caption="Two-dimensional fit to the corresponding 21-item input. Higher correlation and lower rank error indicate a closer fit.")
+```
+
+NMDS preserves distance order more closely in both comparisons. For centered profiles, the correlation rises from **`r sprintf("%.3f to %.3f",rho[2],rho[4])`**, and the mean rank error falls from **`r sprintf("%.2f to %.2f",mean(errors[,2]),mean(errors[,4]))`** points. Some advantage is expected since NMDS explicitly fits an ordering. PCA is more useful here for naming contrasts between items. These are in-sample comparisons.
+
+# 5. Whose position changes most?
+
+## 5.1. Selecting 3 respondents
+
+A map can rotate or flip without changing anyone's neighbors. I therefore use the same rank error to compare maps directly. For each person there are 4 comparisons that change just 1 decision. A–B and C–D isolate centering within each method. A–C and B–D switch methods while holding the input fixed. The **mean of these four shifts** gives each comparison equal weight. The 3 largest means determine the cases, with country and ID used only to break ties.
+
+```{r case-selection}
+shift<-function(a,b)rank_gap(ranks[[a]],ranks[[b]])
+changes<-cbind(AB=shift("A","B"),CD=shift("C","D"),AC=shift("A","C"),BD=shift("B","D"))
+change_mean<-rowMeans(changes)
+selected<-head(order(-change_mean,key,method="radix"),3)
+cases<-key[selected]
+#check that the profiles discussed below stil match the selection
+if(!identical(cases,c("CY-77734","IS-60950","PL-67185")))stop("The selected respondents have changed. Check the sample and update the case descriptions.")
+names(case_colors)<-cases
+case_table<-data.frame(Respondent=cases,changes[selected,],Average=change_mean[selected])
+typical<-data.frame(Respondent="Sample median",as.list(apply(changes,2,median)),Average=median(change_mean))
+knitr::kable(rbind(typical,case_table),digits=2,row.names=FALSE,
+  caption="Average absolute movement in distance ranks (percentile points). Each column has its own sample median.")
+```
+
+Centering changes the typical person's distance ranks by **`r sprintf("%.2f",median(changes[,"AB"]))`** percentile points with PCA and **`r sprintf("%.2f",median(changes[,"CD"]))`** with NMDS. Switching methods while holding the input fixed gives smaller median shifts of **`r sprintf("%.2f",median(changes[,"AC"]))`** and **`r sprintf("%.2f",median(changes[,"BD"]))`**. All 3 respondents in the table exceed the 99th percentile of the average shift (`r round(quantile(change_mean,.99,names=FALSE),2)` points). They happen to come from different countries. There was no country quota at this stage.
+
+```{r four-maps,fig.width=10,fig.height=8,fig.cap="Figure 3. The same 900 people in four maps. Each panel is centered and divided by its root mean squared radius. Both axes use the same scale within a panel. Only within-map distances have a direct interpretation."}
+display_map<-function(j){
+  points<-scale(maps[[j]],scale=FALSE)
+  points<-points/sqrt(mean(rowSums(points^2)))
+  data.frame(Map=map_names[j],ID=key,X=points[,1],Y=points[,2])
+}
+plot_data<-do.call(rbind,lapply(seq_along(maps),display_map))
+focus<-subset(plot_data,ID%in%cases)
+ggplot(plot_data,aes(X,Y))+
+  geom_hline(yintercept=0,colour="grey85")+geom_vline(xintercept=0,colour="grey85")+
+  geom_point(colour="slategray",alpha=.32,size=1.1)+
+  geom_point(data=focus,aes(colour=ID),size=3.1)+
+  ggrepel::geom_label_repel(data=focus,aes(label=ID,colour=ID),seed=seed,
+    box.padding=.48,point.padding=.35,min.segment.length=0,max.overlaps=Inf,size=3.1)+
+  scale_colour_manual(values=case_colors,guide="none")+facet_wrap(~Map,ncol=2)+
+  coord_equal()+labs(x="Dimension 1",y="Dimension 2")+theme(panel.grid=element_blank())
+```
+
+CY-77734 and IS-60950 are close to the middle of both PCA maps. In map C they sit on different sides of the horizontal axis, while in D they appear close together near the edge. PL-67185 shows a different pattern, moving from the edge of A towards the middle of B. The item responses help explain these movements.
+
+## 5.2. Back to the original answers
+
+```{r original-answers,fig.height=7.6,fig.width=9,fig.cap="Figure 4. All 21 original ESS answers for the selected respondents, before reversal or centering. Darker cells indicate greater resemblance to the portrait."}
+answers<-data.frame(ID=factor(rep(cases,each=21),levels=cases),
+  Item=factor(rep(paste(short,items,sep="  /  "),3),levels=rev(paste(short,items,sep="  /  ")[item_order])),
+  Reply=as.vector(t(original[selected,,drop=FALSE])))
+ggplot(answers,aes(ID,Item,fill=Reply))+geom_tile(colour="white",linewidth=.7)+
+  geom_text(aes(label=Reply,colour=Reply<=3),size=3.6)+
+  scale_colour_manual(values=c("TRUE"="white","FALSE"="grey10"),guide="none")+
+  scale_fill_gradient(low="midnightblue",high="ivory",limits=c(1,6),breaks=1:6,
+    labels=c("1  Very much like me","2","3","4","5","6  Not like me at all"))+
+  guides(fill=guide_colourbar(barwidth=24,barheight=.7))+
+  scale_x_discrete(position="top")+labs(x=NULL,y=NULL,fill=NULL)+
+  theme(panel.grid=element_blank(),axis.text.y=element_text(size=10),axis.text.x=element_text(face="bold"))
+```
+
+To see why a point can end up near the middle of a map, I checked how much of each person's squared distance from the sample mean is visible on the first 2 PCs. A low percentage means that most of the person's distinctive answers lie along other directions. The mean in the table uses the **original** ESS coding, where lower scores indicate stronger identification.
+
+```{r case-diagnostics}
+visible<-function(x,fit){
+  total<-rowSums(scale(x,scale=FALSE)^2)
+  100*rowSums(fit$x[,1:2]^2)/total
+}
+#share of each squared deviation explained by the overall response level
+mean_share<-100*ncol(X)*(level-mean(level))^2/rowSums(scale(X,scale=FALSE)^2)
+profile_summary<-data.frame(ID=cases,Original_mean=rowMeans(original)[selected],
+  Level_pct=visible(X,p)[selected],Centered_pct=visible(Z,q)[selected],
+  Centered_PCA_error=errors[selected,2],Centered_NMDS_error=errors[selected,4])
+knitr::kable(profile_summary,digits=2,row.names=FALSE,
+  caption="Individual variation visible in the two PCA planes (%) and distance-rank errors on the centered maps (percentile points).")
+```
+
+**CY-77734.** -> chose 1 for personal safety, a strong government and tradition, but 6 for following rules. The same person identified strongly with having a good time (1) and hardly at all with trying new things (5). These answers cut across the first centered axis. The first 2 PCs capture just **`r sprintf("%.2f",profile_summary$Centered_pct[1])`%** of this profile's centered deviation. A position near the middle of B hides several strong preferences.
+
+**IS-60950.** -> like CY-77734, this person chose 1 for equal opportunities and loyalty, and 6 for wealth. The difference is clearest on rules and modesty. IS-60950 gave both a 1, while CY-77734 gave both a 6. This person also identified with trying new things (1) more than tradition (5). Only **`r sprintf("%.2f",profile_summary$Centered_pct[2])`%** of their centered deviation is visible in B. For both people, the individual rank error is actually higher in D than in B despite the better average fit of D.
+
+**PL-67185.** -> used 5 or 6 for twelve portraits, including success, loyalty and freedom of choice. Safety, following rules, tradition and trying new things all received a 2. Their overall level accounts for **`r round(mean_share[selected[3]],1)`%** of the squared distance from the sample mean before PCA. Removing that level helps explain why the share of the profile visible on the first two axes drops from **`r sprintf("%.2f",profile_summary$Level_pct[3])`%** to **`r sprintf("%.2f",profile_summary$Centered_pct[3])`%**. The move towards the middle is particularly large for this person, even though several of their priorities are quite clear.
+
+## 5.3. Same total, different priorities
+
+CY-77734 and IS-60950 both scored **51 out of 126** on the original items. Subtracting their respective means therefore leaves every difference between them unchanged. My question is "how close do they look to each other on each map?"
+
+```{r neighbor-check}
+
+#rank the second respondent from the viewpoint of the first
+i<-selected[1]
+j<-selected[2]
+gaps<-(original[i,]-original[j,])^2
+two_items<-100*sum(gaps[c("ipfrulea","ipmodsta")])/sum(gaps)
+pair_pct<-100*sum((q$x[i,1:2]-q$x[j,1:2])^2)/sum(gaps)
+pair_table<-data.frame(Input=colnames(eigen_pct),
+  Distance_21=c(as.matrix(dx)[i,j],as.matrix(dz)[i,j]),
+  Rank_21=c(target_ranks[[1]][i,j],target_ranks[[2]][i,j]),
+  PCA_rank=c(ranks$A[i,j],ranks$B[i,j]),NMDS_rank=c(ranks$C[i,j],ranks$D[i,j]))
+knitr::kable(pair_table,row.names=FALSE,digits=3,
+  caption=paste0("How close is ",cases[2]," to ",cases[1],"? Rank 1 is nearest among 899 people. Ties receive midranks."))
+```
+
+The distance stays at **`r round(pair_table$Distance_21[1],2)`** in the full data. The rank changes because centering alters the distances to other people. Rules and modesty together account for **`r round(two_items,1)`%** of the pair's squared distance. The first 2 centered PCs retain only **`r sprintf("%.2f",pair_pct)`%** of that squared distance, which helps explain why B places them so close.
+
+What surprised me was the result for centered NMDS. The method with the best average rank agreement for centered data puts IS-60950 **sixth** among the 899 people closest to CY-77734. The full centered data put the same person **888th**. To see whether that apparent closeness was reproducible, I went back to all five starting configurations.
+
+```{r pair-across-starts}
+#compare this pair in every fitted map, always using the same reference respondent
+pair_rank<-function(points){
+  d<-sqrt(rowSums(sweep(points,2,points[i,],"-")^2))
+  d[i]<-NA
+  rank(round(d,10),na.last="keep")[j]
+}
+start_check<-data.frame(Start=c("PCA",paste("Random",1:4)),
+  Level_stress=raw_mds$all_stress,Level_rank=vapply(raw_mds$solutions,pair_rank,numeric(1)),
+  Centered_stress=center_mds$all_stress,Centered_rank=vapply(center_mds$solutions,pair_rank,numeric(1)))
+knitr::kable(start_check,row.names=FALSE,digits=4,
+  caption="Stress and the rank of the same pair across the five NMDS starts for each input.")
+```
+
+For the centered data, 3 starts place the pair within the six nearest neighbors. The other 2 give ranks of 877 and 878, much closer to the full-data rank. The difference in overall stress between the 5 solutions is less than 0.005. Selecting the lowest stress alone gives little protection against a large error for an individual pair.
+
+## 5.4. Would the same three respondents stand out with different NMDS starts?
+
+The 2 PCA maps stay fixed. Pairing each of the five NMDS solutions for C with each of the five for D gives 25 ways to repeat the selection in Section 5.1. All combinations use the same 900 people and reuse the fitted maps, so they only tell us how sensitive the ranking is to the starting coordinates.
+
+```{r selection-across-starts}
+#rank distances once for each fitted solution
+level_ranks<-lapply(raw_mds$solutions,function(x)rank_rows(dist(x)))
+centered_ranks<-lapply(center_mds$solutions,function(x)rank_rows(dist(x)))
+start_pairs<-expand.grid(level=seq_along(level_ranks),centered=seq_along(centered_ranks))
+case_ranks<-vapply(seq_len(nrow(start_pairs)),function(k){
+  cr<-level_ranks[[start_pairs$level[k]]]
+  dr<-centered_ranks[[start_pairs$centered[k]]]
+  score<-rowMeans(cbind(changes[,"AB"],rank_gap(cr,dr),rank_gap(ranks$A,cr),rank_gap(ranks$B,dr)))
+  match(selected,order(-score,key,method="radix"))
+},integer(length(selected)))
+selection_check<-data.frame(Respondent=cases,Best_rank=apply(case_ranks,1,min),
+  Worst_rank=apply(case_ranks,1,max),Times_in_top_3=rowSums(case_ranks<=3))
+knitr::kable(selection_check,row.names=FALSE,caption="Rank by average shift across 25 combinations of NMDS starts. Rank 1 means the largest shift.")
+```
+
+All 3 respondents stayed within the top **`r max(case_ranks)`** out of 900. PL-67185 made the top three in only **`r selection_check$Times_in_top_3[3]` of 25** combinations. The Polish respondent illustrates a large shift, even though a different start would usually have put someone else in the top three.
+
+## 5.5. How often do distant respondents appear close on a map?
+
+The pair in Section 5.3 came from a deliberately unusual group. To put that example in perspective, I checked all 900 respondents. For each person, I looked for someone ranked 10th or closer on the map but among the farthest 10% in the corresponding 21-item data (rank 810 or higher). These cutoffs pick out particularly large discrepancies. Ties receive average ranks, and each person counts at most once per map.
+
+```{r misleading-neighbors}
+far_rank<-ceiling(.90*(nrow(X)-1))
+affected<-vapply(seq_along(ranks),function(k){
+  full_rank<-target_ranks[[input_id[k]]]
+  flag<-ranks[[k]]<=10 & full_rank>=far_rank
+  sum(rowSums(flag,na.rm=TRUE)>0)
+},integer(1))
+neighbor_summary<-data.frame(Map=map_names,Respondents=affected,Percent=100*affected/nrow(X))
+knitr::kable(neighbor_summary,digits=2,row.names=FALSE,
+  caption="Respondents with at least one apparently close neighbor who ranks in the farthest tenth of the full data.")
+```
+
+Fewer people had such a neighbor on NMDS than on PCA for both inputs. With centered answers, the count fell from **`r affected[2]`** on PCA to **`r affected[4]`** on NMDS. The pair from Cyprus and Iceland is one example of a discrepancy that still occurs on the better-fitting map.
+
+# 6. Discussion
+
+The largest typical change came from deciding whether a person's general level of identification should count. With that level included, the first PC tracks the average answer almost perfectly. After centering, the contrast between tradition and adventure takes its place. The same contrast was already visible on the second axis before centering, and the signs of the selected item correlations agree across the three countries. This gives me more confidence in the broad pattern than in the exact positions of individuals.
+
+For questions about relative priorities, I'd use centered PCA to describe the main contrasts and NMDS to explore overall similarities. I'd also check the 21 answers before describing 2 people as alike. The respondents from Cyprus and Iceland show why. Their identical totals hide opposite answers to two portraits, and even maps with very similar stress disagree about whether the pair are neighbors. All 3 cases stood out across different starts, eventhough their exact ranks changed. Across the whole sample, **`r sprintf("%.2f",neighbor_summary$Percent[4])`%** of respondents had at least one such misleading neighbor on the selected centered NMDS map. That percentage depends on where we draw the line between close and distant.
+
+# 7. Sources and reproducibility
+
+* European Social Survey European Research Infrastructure (ESS ERIC) (https://ess.sikt.no/en/datafile/242aaa39-3bbb-40f5-98bf-bfb1ce53d8ef). 
+* Schwartz, S. H. [A proposal for measuring value orientations across nations](https://www.europeansocialsurvey.org/sites/default/files/2023-06/ESS_core_questionnaire_human_values.pdf)
+* [vegan documentation for monoMDS](https://vegandevs.github.io/vegan/reference/monoMDS.html), the same two-dimensional target and 5 starts are used in each fit.
